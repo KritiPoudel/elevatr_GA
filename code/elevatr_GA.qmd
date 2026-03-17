@@ -1,0 +1,250 @@
+---
+title: "Open data and API"
+author: "Kriti Poudel"  
+format:
+  html:
+    code-fold: true 
+    embed-resources: true
+    toc: true
+    number-sections: true
+    theme: cerulean
+---
+
+# Goal of this project  
+
+  - Identify an open data base related to the elevation of Georgia based on 159 counties 
+
+
+```{r warning=FALSE,message=FALSE}
+library(sf)
+library(terra) #to wrangle spatRaster dataset
+library(tidyterra) #for spatRaster data visualization
+library(tidyverse) #to wrangle the data
+library(tigris) # to retrieve GA information
+library(USAboundaries) # for US state boundaries
+
+library(elevatr)
+
+library(ggthemes)
+library(ggspatial)
+library(ggplot2)
+
+```
+
+
+### Field of study:  
+
+   - Georgia
+
+```{r}
+states <- us_states() %>% 
+  filter(!state_name %in% c("Alaska", "Hawaii", "Puerto Rico"))
+
+ggplot()+
+  geom_sf(data = states,
+          aes(fill = ifelse(state_name == "Georgia", "Georgia", "Other"))) +
+  scale_fill_manual(values = c("Georgia" = "orange", "Other" = "grey80")) +
+  # theme_map()+
+  labs(fill = "States",
+       title = "Field of study - Georgia")+
+  theme_bw()+  
+  theme(legend.position = c(0.9,0.2))+
+
+  annotation_north_arrow(
+    location = "tr",       # "tl", "tr", "bl", or "br"
+    which_north = "true",  
+    pad_x = unit(0.0001, "cm"),
+    pad_y = unit(0.0001, "cm"),
+    style = north_arrow_fancy_orienteering
+  )
+  
+```
+
+Getting the boundary for different counties of GA.
+
+```{r message=FALSE, warning=FALSE}
+ga_counties <- counties(state = "GA", cb = T, progress_bar = F) 
+
+ga_counties %>% 
+  ggplot()+
+  geom_sf()
+```
+
+
+### Retrieving the elevation data
+
+*elevatr* is the go-to R package for accessing elevation data through various APIs (primarily Amazon Web Services Terrain Tiles and the USGS Elevation Point Query Service). It retrieves elevation from digital elevation models (DEMs) and allows you to visualize how terrain height changes across a landscape.
+
+The spatial resolution depends on the Zoom level (z). Here I am downloading it in coarser resolution (150 m) because of computational and memory limitations. 
+
+- Spatial resolution available for this data is upto 4m x 4m.
+
+```{r warning=FALSE, message=FALSE}
+
+elev <- get_elev_raster(ga_counties, z = 10)
+
+```
+
+
+##  Explore the spatial data visually.
+
+```{r message=FALSE, warning=FALSE}
+ggplot() +
+  geom_spatraster(data = rast(elev)) +
+  scale_fill_terrain_c() + # Specialized terrain color scale
+  theme_minimal() +
+  labs(title = "Elevation in Ironhorse", fill = "Elevation (m)")
+```
+
+The data seems to have two clusters with higher elevation in north GA and lower elevation values in south GA.
+
+
+Stacking the elevation data collected from elevatr and GA information together
+```{r message=FALSE, warning=FALSE}
+elev_utm <- elev %>% 
+  rast() %>% 
+  crop(ga_counties) %>% 
+  mask(ga_counties)
+
+elev_utm %>% 
+  ggplot()+
+  geom_spatraster(data = elev_utm)+
+  scale_fill_viridis_c(option = "C")+
+  geom_sf(data = ga_counties, fill = NA)+
+  labs(fill = "Elevation (m)",
+       title = "Spatial distribution of elevation in Georgia")
+```
+
+## EDA 
+
+```{r}
+library(exactextractr)
+
+ga_count_elev <- exact_extract(elev_utm, ga_counties, fun = "mean") %>% 
+  as.data.frame() %>% 
+  rename(elev_m = "." )
+
+count_elev_m <- ga_counties %>% 
+  bind_cols(ga_count_elev) %>% 
+  dplyr::select("NAME", "elev_m")
+
+head(count_elev_m, 3)
+```
+
+### Highest elevation - county
+```{r}
+count_elev_m %>% 
+  filter(elev_m == max(elev_m))
+```
+Towns county has the highest elevation (777 meters).
+
+```{r}
+count_elev_m %>% 
+  mutate(ele_max_flag = ifelse(elev_m == max(elev_m, na.rm = TRUE), "Highest Point", "Other")) %>% 
+  ggplot() +
+  geom_sf(aes(fill = ele_max_flag)) +
+  scale_fill_manual(values = c("Highest Point" = "red", "Other" = "grey80")) +
+  theme_minimal() +
+  labs(title = "Towns county with Highest Elevation")
+```
+And the county lies in North GA
+
+### Lowest elevation - county
+```{r}
+count_elev_m %>% 
+  filter(elev_m == min(elev_m))
+```
+
+Chatham county has the lowest elevation (2 meters).
+
+
+```{r}
+count_elev_m %>% 
+  mutate(ele_min_flag = ifelse(elev_m == min(elev_m, na.rm = TRUE), "Lowest Point", "Other")) %>% 
+  ggplot() +
+  geom_sf(aes(fill = ele_min_flag)) +
+  scale_fill_manual(values = c("Lowest Point" = "red", "Other" = "grey80")) +
+  theme_minimal() +
+  labs(title = "Chatham county with Lowest Elevation")
+  
+```
+
+And the county lies in Southeast part of GA.
+
+
+## Other derivatives calculated
+
+
+```{r}
+terrain_rasters <- terrain(elev_utm, v = c("slope", "aspect"), unit = "degrees")
+
+boundary_final <- count_elev_m %>%
+  mutate(slope_deg  = exact_extract(terrain_rasters$slope, ., 'mean'),
+         aspect_deg = exact_extract(terrain_rasters$aspect, ., 'mode'))
+
+head(boundary_final, 3)
+
+```
+
+
+## Plots - elev,slope,aspect
+
+```{r warning=FALSE, message=FALSE}
+
+plot_map <- function(x, y){
+  boundary_final %>% 
+    st_as_sf() %>% 
+    ggplot()+
+    geom_sf(aes(fill = x), color = "white", lwd = 0.1)+
+    scale_fill_viridis_c(option = "magma")+
+    theme_minimal()+
+    labs(fill = y)+
+    theme_map()+
+    theme(legend.position = c(0.8, 0.65))
+} 
+
+ele_plot<- plot_map(boundary_final$elev_m, "Elevation")
+
+slope_plot <- plot_map(boundary_final$slope_deg, "Slope")
+
+asp_plot <- plot_map(boundary_final$aspect_deg, "Aspect")
+
+library(patchwork)
+
+ele_plot | slope_plot | asp_plot
+```
+
+Northern counties of Georgia has higher elevation and thus higher slope and higher aspect.
+
+## Clustering
+
+clustering is one of the supervised machine learning model that helps us classify the terrain based on the closest centroid with similar features.
+
+
+```{r}
+set.seed(123)
+
+clusters <- boundary_final %>%
+  st_drop_geometry() %>% 
+  dplyr::select(elev_m, slope_deg, aspect_deg) %>% 
+  mutate(across(everything(), scale)) %>% # Normalize data
+  kmeans(centers = 5) #when centers = 3,SS within cluster = 61%, and when centers is 5, it's 90%
+
+boundary_final$cluster_group <- as.factor(clusters$cluster)
+
+boundary_final %>% 
+  st_as_sf() %>% 
+  ggplot()+
+  geom_sf(aes(fill = cluster_group), color = "white", lwd = 0.1) +
+  scale_fill_brewer(palette = "Set1") +
+  theme_minimal() +
+  labs(
+    title = "Spatial Distribution of Terrain Clusters",
+    fill = "Cluster ID"
+  )
+```
+
+Using an unsupervised machine learning approach, specifically *k-means clustering*, the terrain was classified into *five* clusters based on elevation, slope, and terrain characteristics. Increasing the number of cluster centers from *three* to *five* increased the proportion of explained variance from *61%* to *90%*. This indicates that the five-cluster solution captures most of the spatial variability in terrain across Georgia using these three features. Such terrain classification can also assist in selecting research fields with similar topographic characteristics, helping reduce unexplained variability and improving the interpretability of experimental error.
+
+In the northern GA, the transition between cluster is random, there is huge variability between counties. Nonetheless, the colors are more clumped in southern side. The landscape changes gradually there or is more stable compared to the other extreme.
+
